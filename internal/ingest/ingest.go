@@ -20,6 +20,7 @@ import (
 	"github.com/DanielBlei/rabbithole/internal/inference"
 	"github.com/DanielBlei/rabbithole/internal/profile"
 	"github.com/DanielBlei/rabbithole/internal/rank"
+	"github.com/DanielBlei/rabbithole/internal/redact"
 	"github.com/DanielBlei/rabbithole/internal/store"
 )
 
@@ -134,7 +135,7 @@ func run(
 		// so it stays in the store (and on the Sources page) without costing a request.
 		active = config.EnabledFeeds(configured)
 		for _, f := range active {
-			logger.Debug().Str("feed", f.Name).Str("url", f.URL).Str("type", string(f.Type)).
+			logger.Debug().Str("feed", f.Name).Str("url", redact.URL(f.URL)).Str("type", string(f.Type)).
 				Str("since", f.Since.String()).Int("max_items", f.MaxItems).Msg("configured feed")
 		}
 		if disabled := len(configured) - len(active); disabled > 0 {
@@ -481,13 +482,13 @@ func recordFeedFetches(
 		f := store.FeedFetch{
 			FeedID:  feedCfgs[i].ID,
 			Name:    r.Source.Name,
-			URL:     r.Source.URL,
+			URL:     redact.URL(r.Source.URL),
 			Items:   len(r.Items),
 			Elapsed: r.Elapsed,
 			At:      r.At,
 		}
 		if r.Err != nil {
-			f.Error = r.Err.Error()
+			f.Error = redact.String(r.Err.Error())
 		}
 		fetches = append(fetches, f)
 	}
