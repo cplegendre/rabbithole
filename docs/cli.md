@@ -93,6 +93,10 @@ and are never saved.
 | `--markdown` | Also write `YYYY-MM-DD.md` to `--out`, else `ingest.digest_dir` if a config set it, else `./digests` |
 | `--out DIR` | Folder for `--markdown` |
 
+While batches finish, the run logs a per-feed `scoring progress` line and a run-wide
+`run scoring progress` line. The run-wide line adds `in_flight` (scoring requests still
+running) and `peak` (the most that ran at once) to its batch count.
+
 ## classify
 
 ```
@@ -299,6 +303,8 @@ rabbithole items prune [--all | --source NAME [--since D] [--before D]] [--inclu
   continue past individual failures and report the number that failed.
 - `rate` and `note` apply to a single item, as one value cannot meaningfully apply to
   several. `note` requires no quoting; trailing arguments are joined.
+- `rate` stores 0-10. Adaptive ranking uses only the explicit thumb values `10` and `0`;
+  intermediate ratings still display and sort, but are not feedback examples.
 - `prune` deletes items, and only items: one source, everything past a certain age, or a
   window combining both. Todos, ideas, feed health and run history are untouched, so it is
   the way to clean up a feed without starting the database over.

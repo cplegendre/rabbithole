@@ -239,7 +239,7 @@ The core table: one row per article ever seen, whether or not it was scored.
 | `id` | TEXT PK | Derived from the feed's entry id |
 | `source` | TEXT | The feed's `name` at the time of ingest |
 | `title` | TEXT | |
-| `link` | TEXT UNIQUE | **The real identity.** Dedup and upserts key on this |
+| `link` | TEXT UNIQUE | **The real identity.** Upserts and link dedup key on this |
 | `summary` | TEXT | Feed-provided summary, sent to the model |
 | `published_at` | TIMESTAMP | From the feed; NULL when it publishes no date |
 | `created_at` | TIMESTAMP | When this row was first written; stands in for `published_at` when the feed gives none |
@@ -250,6 +250,9 @@ The core table: one row per article ever seen, whether or not it was scored.
 | `llm_profile_id` | TEXT | Stable profile identity used for this score; NULL on historical rows |
 | `llm_profile_name` | TEXT | Display name captured at scoring time |
 | `llm_profile_hash` | TEXT | SHA-256 of the exact comment-stripped profile text used |
+| `llm_feedback_positive` | INTEGER | Selected thumbs-up examples (rating 10) used for this score; NULL when no feedback was used |
+| `llm_feedback_negative` | INTEGER | Selected thumbs-down examples (rating 0) used for this score; NULL when no feedback was used |
+| `llm_feedback_hash` | TEXT | SHA-256 over selected example IDs and polarity; NULL when no feedback was used |
 | `digested_on` | DATE | Run day the item's score was produced |
 | `status` | TEXT | `unread` \| `read` \| `skipped` |
 | `user_score` | INTEGER | 0 to 10, your own rating; outranks `llm_score` in sorting |
@@ -263,9 +266,9 @@ Indexes: `digested_on`, `created_at`, `bookmarked`.
 than by the schema:
 
 - **Model-owned**: `llm_score`, `llm_score_reason`, `llm_score_model`, the three
-  `llm_profile_*` columns and `digested_on`. `Record` writes them during ingest;
-  `ReplaceItemScores` replaces score/provenance fields during an explicit rescore without
-  changing `digested_on`.
+  `llm_profile_*` columns, the three `llm_feedback_*` columns and `digested_on`. `Record`
+  writes them during ingest; `ReplaceItemScores` replaces score/provenance fields during an
+  explicit rescore without changing `digested_on`.
 - **User-owned**: `status`, `user_score`, `user_note`, `bookmarked`. Only `UpdateUserState`
   writes these, and it is the single mutation path shared by the CLI and the HTTP handlers.
 
@@ -279,12 +282,23 @@ distinguishes two versions that share one stable profile ID. Rows from before sc
 keep NULL provenance and remain readable. An explicit recent-item rescore replaces provenance
 with the exact active-profile snapshot used by that operation.
 
+Feedback provenance is historical metadata in the same way. The counts are the number of
+selected positive and negative examples, after excluding the current operation's candidates
+and applying the five-per-polarity cap; they are not a count of every rating in the store.
+`llm_feedback_hash` is a SHA-256 over a fixed policy-version prefix plus the selected example
+IDs and their polarity, not over the example text or the assembled prompt. It is stable for the
+same selection and changes when the selected identities or their polarity change. Profile-only
+scores, and scores from the promptless heuristic scorer, keep all three columns NULL. Rows from
+before schema version 5 keep NULL and remain readable. An explicit rescore replaces them with
+the context used by that operation; a rating change by itself leaves old scores untouched.
+
 `RecentScoredItems(cutoff)` supplies the rescore workflow with deterministic, newest-first
 stored `feeds.Item` values. It uses `COALESCE(published_at, created_at)`, requires an existing
 LLM score, and includes legacy scored rows whose profile provenance is NULL.
 `ReplaceItemScores` performs the short database write only after model calls finish. It updates
-successful score/reason/model/profile fields in one transaction while leaving user ratings,
-notes, status, bookmarks, item metadata, tags and digest membership untouched.
+successful score/reason/model/profile/feedback-provenance fields in one transaction while
+leaving user ratings, notes, status, bookmarks, item metadata, tags and digest membership
+untouched.
 
 ## Content tags and classification state
 
@@ -355,7 +369,10 @@ first import and only if `profile_state` has never been set.
 
 **Dedup.** `ScoredLinks` treats only a link with a non-NULL `llm_score` as done. A row
 recorded without a score is reported as absent so the next run retries it: a scoring
-failure costs one run, not the article.
+failure costs one run, not the article. Within a run, the pre-pass also claims each link and
+item ID first-wins across feeds: an article two feeds carry — the same link, or the same GUID
+under different links — is kept from the first feed in configuration order and skipped,
+before scoring, from the rest.
 
 **Date windows.** `List` and `Count` filter on `COALESCE(published_at, created_at)`, an
 item's own date falling back to when we first saw it, with a matching index. `After` is
@@ -461,7 +478,7 @@ the log bodies along.
 | `fetched` | INTEGER | Items inside the recency window, all feeds |
 | `new_items` | INTEGER | Not-yet-seen items considered for scoring |
 | `scored` | INTEGER | Items the model scored |
-| `skipped` | INTEGER | Already-scored items skipped |
+| `skipped` | INTEGER | Items skipped by dedup: already scored, or a duplicate link or ID earlier in the run |
 | `failed` | INTEGER | Items the model failed to score |
 | `error` | TEXT | Failure message for `error` / `cancelled` |
 
@@ -537,15 +554,18 @@ against, so a password reset that lands first wins and the retire gets `ErrAuthC
 
 ## onboarding
 
-The first-run welcome's progress: one row per `step` (`sources`, `profile`, `ingest`, or
-`dismissed` for the welcome itself) with the `done_at` it was first taken. Written by the web UI
-as the user works through the welcome; marking a step again keeps the first row. The welcome
-shows while no ingest has run, no items are stored and no `dismissed` row exists, so a new
-database greets its user again whatever the browser remembers.
+The first-run popup's record. The only step the store accepts is `dismissed`. Any answer to the
+popup, the x, the backdrop, Escape, or starting a tour writes it. The first dismissal writes the
+row; later ones keep it. Rows under any other step name are ignored.
 
-The welcome is for new installs only. A database that existed before the table gets it with the
-`dismissed` row already in place, and the first time the web UI finds stored items without a
-recorded run (a CLI ingest), it writes that row too.
+The popup shows while no items other than the demo item are stored and no `dismissed` row exists,
+so a new database greets its user again whatever the browser remembers.
+
+The popup is for new installs only. A database that predates this table gets the `dismissed` row
+at upgrade, and the first time the web UI finds such items, it writes that row too.
+
+The tour's position is not stored. It lives in the browser tab, so a reload keeps it and closing
+the tab ends it.
 
 ## config_versions
 
@@ -591,14 +611,15 @@ sequenceDiagram
         I->>I: cap to max_items, newest first
         I->>DB: ScoredLinks(links)
         DB-->>I: already-scored subset
-        alt nothing new
-            I->>I: skip feed
-        else
-            I->>L: score batch (profile + items)
-            L-->>I: score, reason per item
-            I->>DB: Record(items, scores + profile provenance, day)
-            Note right of DB: one tx per feed
-        end
+        I->>I: drop duplicate links and IDs already claimed
+    end
+
+    I->>L: score every batch through one run-wide pool
+    L-->>I: score, reason per item
+
+    loop each feed with new items
+        I->>DB: Record(items, scores + profile provenance, day)
+        Note right of DB: one tx per feed
     end
 
     M->>DB: FinishIngestRun(status, counts, error)
@@ -607,11 +628,18 @@ sequenceDiagram
 
 Two properties worth preserving:
 
-- **Feed isolation.** Scoring and recording happen per feed, in that feed's own transaction.
-  A feed that fails to score is logged and skipped; feeds already committed are not lost.
-- **Dedup precedes scoring.** `ScoredLinks` runs before the model is called, so the
-  expensive step only ever sees genuinely new items. The scorer itself is built lazily, so a
-  run with nothing new never contacts the backend at all.
+- **Run-wide scoring, per-feed recording.** Every feed's batches share one scoring pool, so
+  `max_parallel` is a ceiling for the whole run rather than for each feed alone. Recording
+  still happens per feed, in that feed's own transaction: a feed that fails to record is
+  logged and skipped, and feeds already committed are not lost.
+- **Dedup precedes scoring.** `ScoredLinks` runs before the model is called, and the pre-pass
+  also drops a duplicate link or item ID already claimed by an earlier feed, so the expensive
+  step only ever sees genuinely new items. The scorer itself is built lazily, so a run with
+  nothing new never contacts the backend at all.
+
+A cancel that arrives while scoring is in flight stops the run after the pool stops and
+before recording, so none of that run's feeds are written; rows committed by earlier runs are
+untouched.
 
 The explicit rescore path is separate: it selects scored rows from a fixed seven-day window,
 never fetches feeds, and intentionally scores every selected candidate even when its stored
@@ -673,6 +701,10 @@ table stands in.
 Schema version 4 adds the profile tables and the three nullable provenance columns on `items`.
 On SQLite that is an in-place upgrade from version 3, run in one transaction; a Postgres database
 was never version 3, so its upgrade for that version is a refusal naming the number it expects.
+
+Schema version 5 adds the three nullable `llm_feedback_*` provenance columns on `items`. SQLite
+upgrades a version 4 database in place in one transaction; Postgres, which started at version 4,
+adds the same columns and updates its `schema_version` row. Both engines carry the same number.
 
 The freshness check asks after a table the application owns rather than after the version
 record, so a Postgres database holding these tables but no version row is refused instead of
