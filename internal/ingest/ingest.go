@@ -9,8 +9,10 @@ package ingest
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -55,12 +57,15 @@ type Outcome struct {
 // before scoring lets Run assemble the whole operation's candidate set first,
 // while the per-feed progress lines keep their original shape.
 type preparedFeed struct {
-	start   time.Time
-	raw     int
-	aged    int
-	fetched int
-	skipped int
-	unseen  []feeds.Item
+	start         time.Time
+	raw           int
+	aged          int
+	fetched       int
+	skipped       int
+	items         []feeds.Item
+	scoreItems    []feeds.Item
+	recordItems   []feeds.Item
+	alreadyScored int
 }
 
 // Run fetches every feed in cfg, then scores every feed's fresh items whose
@@ -191,68 +196,231 @@ func run(
 	var candidates []feeds.Item
 	// feedOfItem maps each candidate back to the active feed it came from, so
 	// the post-scoring pass can attribute a score to exactly one feed without
-	// trusting the item's Source label. The pre-pass claims Item.ID first-wins,
-	// so every key here has exactly one owner.
+	// trusting the item's Source label. Observations of one article are grouped
+	// under a single canonical row, so every key here has exactly one owner.
 	feedOfItem := make(map[string]int)
-	// The prepass records nothing, so two feeds carrying one link would both
-	// schedule it. Remember links already claimed by an earlier feed: scoring
-	// now happens after every feed is collected, so this in-run claim is what
-	// keeps a shared link from being scored twice.
-	seenLinks := make(map[string]struct{})
-	// IDs need the same in-run claim. ID is derived from the GUID when one is
-	// present, so two feeds can carry one syndicated article under different
-	// links and still share an Item.ID. Scoring both would write two rows for
-	// one primary key, and the later feed's record transaction would roll the
-	// surviving score back. First feed in active order keeps the item; later
-	// copies are skipped (and counted as such) before they reach the model.
-	seenIDs := make(map[string]struct{})
+
+	// Observation of one filtered item against its resolved identity. Resolution
+	// may point at a persisted row (Exists) or, for a brand-new item, carry a
+	// provisional canonical ID (its parser-derived ID) that the database does not
+	// store yet.
+	type observation struct {
+		feed int
+		item feeds.Item
+		res  store.ItemIdentityResolution
+	}
+	var observations []observation
+
+	// Filter and resolve each feed independently; grouping is decided only after
+	// every feed is resolved, so cross-feed duplicates reconcile the same way
+	// regardless of feed processing order.
 	for i, f := range active {
 		feedItems := results[i].Items
-		if len(feedItems) == 0 {
-			continue
-		}
-		p := preparedFeed{start: time.Now(), raw: len(feedItems)}
-
-		// Each feed filters against its own resolved window, so a firehose can
-		// run a tight lookback while a rarely-updated blog keeps a wide one.
-		fresh := filterByAge(feedItems, f.Since)
-		p.aged = len(fresh)
-
-		// Then the per-feed cap, newest first, so one prolific feed can't eat
-		// the run's whole scoring budget.
-		fresh = capNewest(fresh, f.MaxItems)
-		p.fetched = len(fresh)
-
-		// dedup against the store before scoring: items already scored never
-		// reach the (expensive) scoring phase. A read failure here is a
-		// run-wide DB problem, so it aborts rather than skipping one feed.
-		unseen, err := filterUnscored(ctx, db, fresh)
-		if err != nil {
-			return Outcome{}, err
-		}
-		deduped := unseen[:0:0]
-		for _, item := range unseen {
-			if item.Link != "" {
-				if _, seen := seenLinks[item.Link]; seen {
-					continue
+		p := preparedFeed{raw: len(feedItems)}
+		if len(feedItems) > 0 {
+			p.start = time.Now()
+			fresh := filterByAge(feedItems, f.Since)
+			p.aged = len(fresh)
+			fresh = capNewest(fresh, f.MaxItems)
+			p.fetched = len(fresh)
+			if len(fresh) > 0 {
+				resolutions, rerr := db.ResolveItems(ctx, fresh)
+				if rerr != nil {
+					return Outcome{}, rerr
 				}
-				seenLinks[item.Link] = struct{}{}
-			}
-			if item.ID != "" {
-				if _, seen := seenIDs[item.ID]; seen {
-					continue
+				for _, res := range resolutions {
+					observations = append(observations, observation{feed: i, item: res.Item, res: res})
 				}
-				seenIDs[item.ID] = struct{}{}
 			}
-			deduped = append(deduped, item)
 		}
-		p.skipped = len(fresh) - len(deduped)
-		p.unseen = deduped
 		prepared[i] = p
-		for _, item := range deduped {
-			feedOfItem[item.ID] = i
+	}
+
+	// Reconcile provisional owners with persisted rows. A provisional owner is a
+	// canonical ID claimed for a new item the database has not stored yet; when a
+	// later observation resolves that same article to a persisted row, the two
+	// claims must be unified rather than reported as a conflict between two rows
+	// (only the provisional claim does not exist). Two distinct persisted rows
+	// linked to one article remain a genuine conflict.
+	persistedID := make(map[string]bool)
+	for _, o := range observations {
+		if o.res.Exists {
+			persistedID[o.res.CanonicalID] = true
 		}
-		candidates = append(candidates, deduped...)
+	}
+	parent := make(map[string]string)
+	var find func(string) string
+	find = func(x string) string {
+		root, ok := parent[x]
+		if !ok {
+			parent[x] = x
+			return x
+		}
+		if root != x {
+			root = find(root)
+			parent[x] = root
+		}
+		return root
+	}
+	union := func(a, b string) {
+		ra, rb := find(a), find(b)
+		if ra == rb {
+			return
+		}
+		// A persisted row wins as the root so the group keeps its real ID;
+		// otherwise the smaller string wins so results are order-independent.
+		switch {
+		case persistedID[ra] && !persistedID[rb]:
+			parent[rb] = ra
+		case persistedID[rb] && !persistedID[ra]:
+			parent[ra] = rb
+		default:
+			if rb < ra {
+				ra, rb = rb, ra
+			}
+			parent[rb] = ra
+		}
+	}
+	keyOwners := make(map[string][]string)
+	var keyOrder []string
+	addKey := func(key, canonical string) {
+		if key == "" {
+			return
+		}
+		if _, ok := keyOwners[key]; !ok {
+			keyOrder = append(keyOrder, key)
+		}
+		keyOwners[key] = append(keyOwners[key], canonical)
+	}
+	for _, o := range observations {
+		addKey("id:"+o.item.ID, o.res.CanonicalID)
+		if strings.TrimSpace(o.item.GUID) != "" {
+			addKey("guid:"+o.item.GUID, o.res.CanonicalID)
+		}
+		if strings.TrimSpace(o.item.Link) != "" {
+			addKey("link:"+o.item.Link, o.res.CanonicalID)
+		}
+	}
+	for _, key := range keyOrder {
+		owners := keyOwners[key]
+		var persisted []string
+		seenPersisted := make(map[string]bool, len(owners))
+		for _, c := range owners {
+			if persistedID[c] {
+				root := find(c)
+				if !seenPersisted[root] {
+					seenPersisted[root] = true
+					persisted = append(persisted, root)
+				}
+			}
+		}
+		if len(persisted) > 1 {
+			return Outcome{}, fmt.Errorf(
+				"%w: identity key %s maps to persisted rows %v",
+				store.ErrItemIdentityConflict, key, persisted,
+			)
+		}
+		target := owners[0]
+		if len(persisted) == 1 {
+			target = persisted[0]
+		}
+		for _, c := range owners {
+			union(target, c)
+		}
+	}
+
+	type identityGroup struct {
+		canonical string
+		persisted bool
+		scored    bool
+		members   []int // observation indices, in feed order
+	}
+	groupByRoot := make(map[string]*identityGroup)
+	var groupOrder []string
+	for idx, o := range observations {
+		root := find(o.res.CanonicalID)
+		g := groupByRoot[root]
+		if g == nil {
+			g = &identityGroup{canonical: root, persisted: persistedID[root]}
+			groupByRoot[root] = g
+			groupOrder = append(groupOrder, root)
+		}
+		if o.res.Exists && o.res.Scored {
+			g.scored = true
+		}
+		g.members = append(g.members, idx)
+	}
+
+	keptScored := make([]int, len(active))
+	for _, root := range groupOrder {
+		g := groupByRoot[root]
+		rep := observations[g.members[0]]
+		// Link and GUID come from the most authoritative observation: the one
+		// that carries a GUID (so a GUID-based move or backfill wins), else the
+		// first with a link. The synthesized record item is placed in the feed of
+		// the first observation so cross-feed duplicates persist exactly once.
+		link := ""
+		guid := ""
+		feedID := ""
+		for _, mi := range g.members {
+			m := observations[mi].item
+			if guid == "" && strings.TrimSpace(m.GUID) != "" {
+				guid = m.GUID
+			}
+			if link == "" && strings.TrimSpace(m.GUID) != "" && strings.TrimSpace(m.Link) != "" {
+				link = m.Link
+			}
+			if feedID == "" && strings.TrimSpace(m.FeedID) != "" {
+				feedID = m.FeedID
+			}
+		}
+		if link == "" {
+			for _, mi := range g.members {
+				if m := observations[mi].item; strings.TrimSpace(m.Link) != "" {
+					link = m.Link
+					break
+				}
+			}
+		}
+
+		fi := rep.feed
+		keep := rep.item
+		keep.ID = g.canonical
+		prepared[fi].items = append(prepared[fi].items, keep)
+		feedOfItem[g.canonical] = fi
+		if !g.scored {
+			prepared[fi].scoreItems = append(prepared[fi].scoreItems, keep)
+		} else {
+			keptScored[fi]++
+		}
+
+		needRecord := !g.persisted || !g.scored
+		for _, mi := range g.members {
+			if observations[mi].res.RequiresMetadataUpdate {
+				needRecord = true
+				break
+			}
+		}
+		if needRecord {
+			record := rep.item
+			record.ID = g.canonical
+			record.GUID = guid
+			record.FeedID = feedID
+			record.Link = link
+			prepared[fi].recordItems = append(prepared[fi].recordItems, record)
+		}
+	}
+
+	obsPerFeed := make([]int, len(active))
+	for _, o := range observations {
+		obsPerFeed[o.feed]++
+	}
+	for i := range prepared {
+		// Items that grouped into a row first claimed by another feed were
+		// skipped as duplicates; kept items already scored are skipped too.
+		prepared[i].skipped = (obsPerFeed[i] - len(prepared[i].items)) + keptScored[i]
+		prepared[i].alreadyScored = keptScored[i]
+		candidates = append(candidates, prepared[i].scoreItems...)
 	}
 
 	// Run-wide scoring progress: batches are counted across every feed, so a
@@ -262,7 +430,7 @@ func run(
 	// per-feed totals the progress callbacks report.
 	runBatches := 0
 	for _, p := range prepared {
-		runBatches += batchCount(len(p.unseen), cfg.Inference.BatchSize)
+		runBatches += batchCount(len(p.scoreItems), cfg.Inference.BatchSize)
 	}
 
 	// One accounting record per enabled feed — including feeds that fetched
@@ -283,10 +451,10 @@ func run(
 	feedBatchTotals := make([]int, len(active))
 	for i, f := range active {
 		p := prepared[i]
-		feedBatchTotals[i] = batchCount(len(p.unseen), cfg.Inference.BatchSize)
+		feedBatchTotals[i] = batchCount(len(p.scoreItems), cfg.Inference.BatchSize)
 		logger.Info().Str("feed", f.Name).
 			Int("raw", p.raw).Int("filtered", p.fetched).
-			Int("new", len(p.unseen)).Int("skipped", p.skipped).
+			Int("new", len(p.scoreItems)).Int("skipped", p.skipped).
 			Bool("fetch_failed", results[i].Err != nil).
 			Msg("feed accounting")
 	}
@@ -330,15 +498,16 @@ func run(
 		// One line per feed says what there is to do: how many new items to
 		// score and how many were skipped as already scored. new=0 means there
 		// was nothing to process for this feed.
-		logger.Info().Str("feed", f.Name).Int("new", len(p.unseen)).Int("skipped", p.skipped).
+		logger.Info().Str("feed", f.Name).Int("new", len(p.scoreItems)).Int("skipped", p.skipped).
 			Msg("processing feed")
 	}
 
+	var scores map[string]rank.ItemScore
+	model := store.DemoItemModel
 	if len(candidates) > 0 {
 		// Resolve/validate the backend only when there is something to score,
 		// so a run with nothing new never reaches the model.
 		var scorer rank.Scorer = demoScorer{}
-		model := store.DemoItemModel
 		if !opts.Demo {
 			if cfg.Inference.Provider != config.ProviderHeuristic {
 				logger.Info().Str("backend", cfg.Inference.Provider).Msg("connecting to model")
@@ -355,10 +524,10 @@ func run(
 		// progress line it advances. Empty groups contribute no batches.
 		groups := make([][]feeds.Item, len(active))
 		for i := range prepared {
-			groups[i] = prepared[i].unseen
+			groups[i] = prepared[i].scoreItems
 		}
 		scoreStart := time.Now()
-		scores := rank.ScoreGroups(
+		scores = rank.ScoreGroups(
 			ctx, scorer, scoringContext.Profile, groups, cfg.Inference.BatchSize, cfg.Inference.MaxParallel,
 			rank.WithFeedback(scoringContext.Feedback),
 			rank.OnBatchProgress(func(p rank.BatchProgress) {
@@ -378,37 +547,41 @@ func run(
 		if err := ctx.Err(); err != nil {
 			return outcome, err
 		}
+	}
 
-		// Persist per feed, in active (config/display) order, even though
-		// scoring completed run-wide. Each feed keeps its own transaction and
-		// its own Result select, so one feed's record failure cannot roll back
-		// another's already committed work.
-		for i, f := range active {
-			p := prepared[i]
-			if len(p.unseen) == 0 {
+	// Persist per feed, in active (config/display) order, even though
+	// scoring completed run-wide. Each feed keeps its own transaction and
+	// its own Result select, so one feed's record failure cannot roll back
+	// another's already committed work.
+	for i, f := range active {
+		p := prepared[i]
+		if len(p.items) == 0 && len(p.recordItems) == 0 {
+			// A feed can be duplicate-only (its items all resolved to a row an
+			// earlier feed already claimed) yet still carry metadata the owner
+			// lacks, e.g. a GUID backfill. Skip only when there is nothing at
+			// all to persist.
+			continue
+		}
+		feedScores := scoresForFeed(scores, p.scoreItems, feedOfItem, i)
+		failed := len(p.scoreItems) - len(feedScores)
+		outcome.Failed += failed
+		logger.Info().Str("feed", f.Name).Int("processed", len(feedScores)).Int("failed", failed).
+			Msg("items processed")
+		selected := rank.Select(p.items, feedScores)
+
+		if opts.Record && len(p.recordItems) > 0 {
+			if err := record(ctx, db, p.recordItems, feedScores, model, activeProfile, day); err != nil {
+				logger.Warn().Str("feed", f.Name).Err(err).Msg("recording feed failed, skipping")
 				continue
 			}
-			feedScores := scoresForFeed(scores, p.unseen, feedOfItem, i)
-			failed := len(p.unseen) - len(feedScores)
-			outcome.Failed += failed
-			logger.Info().Str("feed", f.Name).Int("processed", len(feedScores)).Int("failed", failed).
-				Msg("items processed")
-			selected := rank.Select(p.unseen, feedScores)
-
-			if opts.Record {
-				if err := record(ctx, db, p.unseen, feedScores, model, activeProfile, day); err != nil {
-					logger.Warn().Str("feed", f.Name).Err(err).Msg("recording feed failed, skipping")
-					continue
-				}
-				logger.Info().Str("feed", f.Name).Int("recorded", len(p.unseen)).Int("scored", len(feedScores)).
-					Int("results", len(selected)).Int("failed", failed).
-					Str("elapsed", time.Since(p.start).Round(100*time.Millisecond).String()).Msg("ingested to db")
-			}
-
-			outcome.Unseen = append(outcome.Unseen, p.unseen...)
-			outcome.Results = append(outcome.Results, selected...)
-			outcome.Scored += len(feedScores)
+			logger.Info().Str("feed", f.Name).Int("recorded", len(p.recordItems)).Int("scored", len(feedScores)).
+				Int("results", len(selected)).Int("failed", failed).
+				Str("elapsed", time.Since(p.start).Round(100*time.Millisecond).String()).Msg("ingested to db")
 		}
+
+		outcome.Unseen = append(outcome.Unseen, p.scoreItems...)
+		outcome.Results = append(outcome.Results, selected...)
+		outcome.Scored += len(feedScores)
 	}
 
 	// Each feed selected its own results; re-sort the merged set so the digest
@@ -565,29 +738,6 @@ func filterByAge(items []feeds.Item, since time.Duration) []feeds.Item {
 		}
 	}
 	return out
-}
-
-// filterUnscored drops items whose link already carries an LLM score, keeping
-// the ones still worth scoring: links the store has never seen, plus links it
-// recorded without a score (a prior run that failed to score them). Keying on
-// link rather than the derived id means a feed re-issuing a different GUID for
-// the same article no longer slips past dedup and gets needlessly re-scored.
-func filterUnscored(ctx context.Context, db *store.Store, items []feeds.Item) ([]feeds.Item, error) {
-	links := make([]string, len(items))
-	for i, it := range items {
-		links[i] = it.Link
-	}
-	scored, err := db.ScoredLinks(ctx, links)
-	if err != nil {
-		return nil, err
-	}
-	out := items[:0:0]
-	for _, it := range items {
-		if !scored[it.Link] {
-			out = append(out, it)
-		}
-	}
-	return out, nil
 }
 
 // record persists every scored item's verdict. Each scored item is stamped with
